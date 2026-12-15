@@ -119,7 +119,8 @@ test('two-factor login: set-up, recovery codes and the second step, without acce
   await a11y('set-up page');
   const key = (await page.locator('dd code').first().textContent())!.replace(/\s/g, '');
   const secret = unbase32(key);
-  await page.getByLabel('The code the app shows now').fill(hotp(secret, step(Date.now())));
+  const setupStep = step(Date.now());
+  await page.getByLabel('The code the app shows now').fill(hotp(secret, setupStep));
   await page.getByRole('button', { name: 'Turn on two-factor login' }).click();
   await expect(page.getByRole('heading', { name: 'Two-factor login is on' })).toBeVisible();
   await a11y('recovery codes page');
@@ -129,8 +130,8 @@ test('two-factor login: set-up, recovery codes and the second step, without acce
   await page.getByRole('button', { name: 'Log in' }).click();
   await expect(page.getByLabel('Code from your authenticator app, or a recovery code')).toBeVisible();
   await a11y('second step');
-  // A fresh step's code: the set-up used this one.
-  await page.waitForTimeout(31_000);
+  // A fresh step's code: the set-up used this one (at most 30 s away).
+  while (step(Date.now()) <= setupStep) await page.waitForTimeout(200);
   await page.getByLabel('Code from your authenticator app, or a recovery code').fill(hotp(secret, step(Date.now())));
   await page.getByRole('button', { name: 'Log in' }).click();
   await expect(page).toHaveURL(/\/containers$/);

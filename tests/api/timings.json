@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "files": {
+    "tests/api/autoupdate.test.ts": 89843,
+    "tests/api/copy.test.ts": 70825,
+    "tests/api/docker.test.ts": 47132,
+    "tests/api/twofactor.test.ts": 35558,
+    "tests/api/create.test.ts": 34794,
+    "tests/api/updates.test.ts": 25600,
+    "tests/api/edit.test.ts": 20158,
+    "tests/api/security.test.ts": 17543,
+    "tests/api/cleanup.test.ts": 13761,
+    "tests/api/registries.test.ts": 11951,
+    "tests/api/bulk.test.ts": 7997,
+    "tests/api/activity.test.ts": 6549,
+    "tests/api/roles.test.ts": 5946,
+    "tests/api/tags.test.ts": 5888,
+    "tests/api/upgrade.test.ts": 809
+  }
+}

@@ -6,6 +6,9 @@ import { Client, DOCKER, readyServer, startServer, type Running } from './helper
 
 const IMAGE = 'busybox:1.36';
 const run = Math.random().toString(36).slice(2, 8);
+// The host name in DOCKER_HOST (dind, or dind-2, ... for the other parallel workers): a compose
+// service of that name is the one serving kontainers' Docker API.
+const API_SERVICE = DOCKER ? new URL(DOCKER.replace(/^tcp:\/\//, 'http://')).hostname : '';
 
 async function dockerApi(path: string, init: RequestInit = {}) {
   const base = DOCKER.replace(/^tcp:\/\//, 'http://');
@@ -122,15 +125,15 @@ describe.skipIf(!DOCKER)('docker flows', () => {
   });
 
   test('kontainers refuses to stop or remove itself or the container serving its Docker API', async () => {
-    // DOCKER_HOST here is tcp://dind:2375, so the sibling whose compose service is "dind" plays the
-    // socket proxy. Another service of the same project is an ordinary container.
+    // DOCKER_HOST here is tcp://dind:2375, so the sibling whose compose service is "dind" (API_SERVICE)
+    // plays the socket proxy. Another service of the same project is an ordinary container.
     const mk = async (name: string, project: string, service = 'app') => {
       const r = await dockerApi(`/containers/create?name=${name}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ Image: IMAGE, Cmd: ['sleep', '300'], Labels: { 'com.docker.compose.project': project, 'com.docker.compose.service': service } }) });
       expect(r.status).toBe(201);
       expect((await dockerApi(`/containers/${name}/start`, { method: 'POST' })).status).toBe(204);
     };
     const [own, sib, other, app] = [`k-${run}-self`, `k-${run}-sib`, `k-${run}-oth`, `k-${run}-app`];
-    await mk(own, `kself${run}`, 'kontainers'); await mk(sib, `kself${run}`, 'dind'); await mk(other, `kother${run}`); await mk(app, `kself${run}`);
+    await mk(own, `kself${run}`, 'kontainers'); await mk(sib, `kself${run}`, API_SERVICE); await mk(other, `kother${run}`); await mk(app, `kself${run}`);
     // A second server that believes it runs in `own`.
     const { srv: s2, c: c2 } = await readyServer({ KONTAINERS_SELF_CONTAINER: own });
     try {
@@ -218,7 +221,7 @@ describe.skipIf(!DOCKER)('docker flows', () => {
 
   test('proxy rules cannot target kontainers or the container serving its Docker API', async () => {
     // Under compose, DOCKER_HOST=tcp://docker-proxy:2375 names the socket proxy's service. Here the
-    // daemon is tcp://dind:2375, so a sibling whose compose service is "dind" plays that part.
+    // daemon is tcp://dind:2375, so a sibling whose compose service is "dind" (API_SERVICE) plays that part.
     const mk = async (name: string, labels: Record<string, string>) => {
       const r = await dockerApi(`/containers/create?name=${name}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ Image: IMAGE, Cmd: ['sleep', '300'], Labels: labels }) });
       expect(r.status).toBe(201);
@@ -227,7 +230,7 @@ describe.skipIf(!DOCKER)('docker flows', () => {
     const project = `kpx${run}`;
     const [own, api, app] = [`k-${run}-pself`, `k-${run}-papi`, `k-${run}-papp`];
     await mk(own, { 'com.docker.compose.project': project, 'com.docker.compose.service': 'kontainers' });
-    await mk(api, { 'com.docker.compose.project': project, 'com.docker.compose.service': 'dind' });
+    await mk(api, { 'com.docker.compose.project': project, 'com.docker.compose.service': API_SERVICE });
     await mk(app, { 'com.docker.compose.project': project, 'com.docker.compose.service': 'app' });
     const { srv: s2, c: c2 } = await readyServer({ KONTAINERS_SELF_CONTAINER: own, KONTAINERS_PROXY: '1', KONTAINERS_CADDY_BIN: '/nonexistent/caddy', KONTAINERS_PROXY_NETWORK: `kpx-${run}` });
     try {

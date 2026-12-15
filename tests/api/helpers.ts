@@ -5,7 +5,13 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
 export const PW = 'correct horse battery';
-export const DOCKER = process.env.KONTAINERS_TEST_DOCKER_HOST || '';
+// The test daemon: KONTAINERS_TEST_DOCKER_HOST, or under `bun test --parallel` a comma-separated
+// list with one daemon per worker (BUN_TEST_WORKER_ID 1, 2, ...), so files that run at the same
+// time never share a daemon. scripts/test.sh api starts them.
+const WORKER = Number(process.env.BUN_TEST_WORKER_ID) || 1;
+const HOSTS = (process.env.KONTAINERS_TEST_DOCKER_HOST || '').split(',').map(h => h.trim()).filter(Boolean);
+if (HOSTS.length > 1 && WORKER > HOSTS.length) throw new Error(`test worker ${WORKER} has no daemon of its own: KONTAINERS_TEST_DOCKER_HOST lists ${HOSTS.length}`);
+export const DOCKER = HOSTS.length ? HOSTS[Math.min(WORKER, HOSTS.length) - 1] : '';
 
 export interface Running {
   base: string;
@@ -17,7 +23,8 @@ export interface Running {
   kill: () => Promise<void>;
 }
 
-let nextPort = 20000 + Math.floor(Math.random() * 20000);
+// A block of ports per parallel worker: the workers share one network namespace.
+let nextPort = 20000 + ((WORKER - 1) % 10) * 4000 + Math.floor(Math.random() * 3000);
 
 export async function startServer(env: Record<string, string> = {}, dataDir = mkdtempSync(join(tmpdir(), 'kontainers-api-'))): Promise<Running> {
   const port = nextPort++;
