@@ -455,10 +455,15 @@ rather than modified.
 
 ## Development
 
-All tests run in containers against a throwaway Docker-in-Docker daemon; nothing is published on
-the host.
+All tests run in containers against throwaway Docker-in-Docker daemons; nothing is published on
+the host. Two commands cover the usual loop:
 
-    scripts/test.sh            # all suites
+    bun run test:fast          # typecheck and unit tests, in seconds: the inner loop
+    bun run test:all           # every suite at once, as CI runs them (about 3 minutes)
+
+They run `scripts/test.sh unit` and `scripts/test.sh all`; one suite at a time:
+
+    scripts/test.sh            # every suite at once; a line per suite as it ends, logs in .scratch/test-logs/
     scripts/test.sh unit       # typecheck and unit tests
     scripts/test.sh api        # the server process against dind (Docker 28), with real docker compose
     scripts/test.sh image      # the built image, behind docker-socket-proxy
@@ -469,9 +474,12 @@ the host.
     scripts/test.sh copies     # updates of compose and docker run containers on Docker 29 (containerd image store)
 
 The image suite also runs the image with its data volume on a 1 MB tmpfs and fills it; the browser
-suite runs axe-core (WCAG 2 A and AA) on every page at desktop and phone size. Set
+suite runs axe-core (WCAG 2 A and AA) on every page at desktop and phone size. The api suite runs
+four test files at a time, each worker with a daemon of its own (`API_WORKERS`, slowest files first
+from `tests/api/timings.json`; `API_UPDATE_TIMINGS=1` rewrites it); `API_FILES=tests/api/x.test.ts`
+runs one file. For `all`, `SUITES` picks the suites and `JOBS` limits how many run at once. Set
 `DIND_MIRROR=https://mirror.gcr.io` when many runs share one address, against Docker Hub's
-anonymous pull limit; CI does.
+anonymous pull limit (each api worker's daemon pulls its own images); CI does.
 
 `KEEP=1` leaves the test environment running for inspection.
 

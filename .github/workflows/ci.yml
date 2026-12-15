@@ -4,13 +4,23 @@ on:
   push:
     branches: [main]
   pull_request:
+  # release.yml runs every suite through this workflow when ci has not passed on the tagged commit.
+  workflow_call:
 
 permissions:
   contents: read
 
+# A newer push to a pull request cancels the run for the older one. Every other run (main, a
+# release) has a group of its own, so none waits for or cancels another.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     runs-on: ubuntu-24.04
+    # The slowest suite takes about 3 minutes; a hung one must not hold a runner for 6 hours.
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -27,6 +37,7 @@ jobs:
   image-arm64:
     # The image must build on both release architectures.
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - run: docker build -t kontainers:arm64 .

@@ -6,7 +6,7 @@ import { Client, PW, readyServer, runMain, type Running } from './helpers';
 import { hotp, step, unbase32 } from '../../src/totp';
 
 describe('two-factor login', () => {
-  let srv: Running, c: Client, secret: Uint8Array, recovery: string[] = [];
+  let srv: Running, c: Client, secret: Uint8Array, recovery: string[] = [], setupStep = 0;
   const code = (offset = 0) => hotp(secret, step(Date.now()) + offset);
   const passwordStep = async (cl: Client) => {
     const res = await cl.post('/login', { username: 'admin', password: PW }, { csrf: false });
@@ -32,7 +32,8 @@ describe('two-factor login', () => {
     const wrong = await c.post('/settings/2fa/confirm', { code: '000000' });
     expect(wrong.status).toBe(400);
     expect(await wrong.text()).toContain('that code does not match');
-    const ok = await c.post('/settings/2fa/confirm', { code: code() });
+    setupStep = step(Date.now());
+    const ok = await c.post('/settings/2fa/confirm', { code: hotp(secret, setupStep) });
     const shown = await ok.text();
     recovery = [...shown.matchAll(/<li><code>([a-z2-7]{5}-[a-z2-7]{5})<\/code><\/li>/g)].map(m => m[1]);
     expect(recovery).toHaveLength(10);
@@ -52,7 +53,8 @@ describe('two-factor login', () => {
   });
 
   test('the password alone does not log in; the code does, once', async () => {
-    await Bun.sleep(31_000); // the set-up used this step's code
+    // The set-up used its step's code, and a code works once: wait for the next step (at most 30 s).
+    while (step(Date.now()) <= setupStep) await Bun.sleep(200);
     const other = new Client(srv.base);
     const first = await passwordStep(other);
     expect(first.res.status).toBe(200);

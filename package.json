@@ -10,7 +10,9 @@
     "typecheck": "tsc --noEmit",
     "test": "bun test tests/unit",
     "test:api": "bun test tests/api",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "test:fast": "scripts/test.sh unit",
+    "test:all": "scripts/test.sh all"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.14.0",

@@ -1,10 +1,13 @@
 #!/bin/sh
 # Runs the test suites in containers. Nothing runs on the host and nothing is published:
-# the Docker daemon under test is a throwaway docker:dind on a private network.
+# the Docker daemons under test are throwaway docker:dind containers on a private network.
 #
-#   scripts/test.sh            everything below, in order
-#   scripts/test.sh unit       typecheck and unit tests
-#   scripts/test.sh api        the server process against dind (API_FILES=tests/api/x.test.ts for one file)
+#   scripts/test.sh            every suite below at once (as CI runs them), each with daemons of its
+#                              own; a line per suite as it ends, its log in .scratch/test-logs/
+#   scripts/test.sh unit       typecheck and unit tests: the inner loop (bun run test:fast)
+#   scripts/test.sh api        the server process against dind, API_WORKERS test files at a time,
+#                              each worker with a daemon of its own (API_FILES=tests/api/x.test.ts
+#                              for one file)
 #   scripts/test.sh image      build the image and smoke-test it behind the socket proxy
 #   scripts/test.sh e2e        Playwright (Chromium) against the image
 #   scripts/test.sh proxy      proxy rules and certificates against Pebble, all inside dind
@@ -17,7 +20,9 @@
 #                              image size, startup time and idle memory (not part of "all")
 #
 # Env: BUN_IMAGE (default oven/bun:1.4.5, the image's Bun), CACHE_VOLUME (default kontainers-test-cache),
-#      DIND_MIRROR (a registry mirror for the test daemons, e.g. https://mirror.gcr.io, against Docker Hub's pull limit)
+#      DIND_MIRROR (a registry mirror for the test daemons, e.g. https://mirror.gcr.io, against Docker Hub's pull limit),
+#      API_WORKERS (default 4; 1 for API_FILES), SUITES and JOBS (for "all": which suites, how many at once; default all 8),
+#      TEST_IMAGE (default kontainers:test, the tag of the image under test on the outer daemon)
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -25,57 +30,155 @@ SUITE=${1:-all}
 BUN_IMAGE=${BUN_IMAGE:-oven/bun:1.4.5}
 CACHE=${CACHE_VOLUME:-kontainers-test-cache}
 # The image under test on the outer daemon. Inside dind it is always kontainers:test. A tag per run lets
-# several runs share one daemon (scripts/ptest.sh runs every suite at once).
+# several runs share one daemon.
 IMG=${TEST_IMAGE:-kontainers:test}
+PWIMG=mcr.microsoft.com/playwright:v1.65.1-noble
+SOCKPROXY_IMAGE=tecnativa/docker-socket-proxy:0.3.0
+PEBBLE=ghcr.io/letsencrypt/pebble:latest
+CHALL=ghcr.io/letsencrypt/pebble-challtestsrv:latest
 ID=$$
 NET=kontainers-test-$ID
 DIND=kontainers-dind-$ID
 # Docker 29 starts with the containerd image store; 28 with the classic one.
 if [ "$SUITE" = copies ]; then DIND_IMAGE=${DIND_IMAGE:-docker:29-dind}; else DIND_IMAGE=${DIND_IMAGE:-docker:28-dind}; fi
+# The test containers mostly run `sleep 600`, which as PID 1 ignores SIGTERM: every docker stop,
+# restart and recreate of one waited Docker's full 10 s before its SIGKILL. With --init the daemon
+# starts containers under docker-init, which passes SIGTERM on, so they stop at once. Not where
+# kontainers itself runs on the test daemon (proxy, renewal, compose, screenshots): there the
+# image's own signal handling is part of what is tested.
+case $SUITE in api|copies|image|e2e) DIND_INIT=--init ;; *) DIND_INIT= ;; esac
+if [ -n "${API_FILES:-}" ]; then API_WORKERS=${API_WORKERS:-1}; else API_WORKERS=${API_WORKERS:-4}; fi
 
 APP=kontainers-app-$ID
 SOCKPROXY=kontainers-sockproxy-$ID
 SOCKVOL=kontainers-dindsock-$ID
+# Every daemon this run starts: $DIND (alias dind) and, for the api workers, $DIND-2 (dind-2), ...
+DINDS=
+BUILD_PID=
+PULL_PIDS=
 
 cleanup() {
-  if [ -n "${KEEP:-}" ]; then echo "KEEP set: left $DIND, $NET and $SOCKVOL running; remove them with docker rm -f / network rm / volume rm"; return; fi
-  docker rm -f -v "$APP" "$SOCKPROXY" "$DIND" >/dev/null 2>&1 || true
+  [ -z "$BUILD_PID$PULL_PIDS" ] || kill $BUILD_PID $PULL_PIDS 2>/dev/null || true
+  if [ -n "${KEEP:-}" ]; then echo "KEEP set: left$DINDS, $NET and $SOCKVOL running; remove them with docker rm -f / network rm / volume rm"; return; fi
+  docker rm -f -v "$APP" "$SOCKPROXY" $DINDS >/dev/null 2>&1 || true
   docker volume rm "$SOCKVOL" >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
 }
+trap cleanup EXIT INT TERM
 
-start_dind() {
-  # TLS off is safe here: the daemon is reachable only on this private network and publishes no port.
-  docker run -d --privileged --name "$DIND" --network "$NET" --network-alias dind \
-    -v "$SOCKVOL":/var/run -e DOCKER_TLS_CERTDIR= "$DIND_IMAGE" ${DIND_MIRROR:+--registry-mirror=$DIND_MIRROR} \
-    --host=tcp://0.0.0.0:2375 --host=unix:///var/run/docker.sock >/dev/null
-  i=0
-  until docker exec "$DIND" docker version >/dev/null 2>&1; do
-    i=$((i + 1)); [ $i -gt 60 ] && { docker logs "$DIND"; exit 1; }; sleep 1
+# Runs "$@" quietly until it succeeds, every 0.2 s for at most $1 seconds; fails after that.
+wait_until() {
+  n=$(($1 * 5)); shift
+  until "$@" >/dev/null 2>&1; do
+    n=$((n - 1)); [ $n -gt 0 ] || return 1
+    sleep 0.2
   done
 }
-trap cleanup EXIT INT TERM
+
+# Starts a test daemon in the background (dind_wait waits until it answers).
+#   $1  container name   $2  its alias on $NET   $3  a volume for its /var/run (the socket proxy reads it)
+dind_start() {
+  # TLS off is safe here: the daemon is reachable only on this private network and publishes no port.
+  docker run -d --privileged --name "$1" --network "$NET" --network-alias "$2" ${3:+-v "$3":/var/run} \
+    -e DOCKER_TLS_CERTDIR= "$DIND_IMAGE" ${DIND_MIRROR:+--registry-mirror=$DIND_MIRROR} $DIND_INIT \
+    --host=tcp://0.0.0.0:2375 --host=unix:///var/run/docker.sock >/dev/null
+  DINDS="$DINDS $1"
+}
+dind_wait() {
+  wait_until 60 docker exec "$1" docker version || { docker logs "$1"; exit 1; }
+}
+
+# The image under test, built in the background while the daemons start (image_ready waits for it).
+# KONTAINERS_TEST_PREBUILT=1: $IMG is already built (scripts/test.sh all builds it once for every suite).
+image_build() {
+  if [ -n "${KONTAINERS_TEST_PREBUILT:-}" ]; then return; fi
+  docker build -q -t "$IMG" . >/dev/null &
+  BUILD_PID=$!
+}
+image_ready() {
+  if [ -n "$BUILD_PID" ]; then
+    wait "$BUILD_PID" || { echo "the image did not build"; exit 1; }
+    BUILD_PID=
+  fi
+  docker image inspect "$IMG" >/dev/null 2>&1 || docker build -q -t "$IMG" . >/dev/null
+}
+# Pulls an image in the background, unless it is here already (a :latest one always); pulls_done
+# waits for them. A docker run of the image meanwhile joins the pull.
+pull_bg() {
+  case $1 in *:latest) ;; *) if docker image inspect "$1" >/dev/null 2>&1; then return; fi ;; esac
+  docker pull -q "$1" >/dev/null 2>&1 &
+  PULL_PIDS="$PULL_PIDS $!"
+}
+pulls_done() {
+  [ -z "$PULL_PIDS" ] || wait $PULL_PIDS || true
+  PULL_PIDS=
+}
 
 bun_run() {
   docker run --rm --network "$NET" \
     -v "$CACHE":/cache -e BUN_INSTALL_CACHE_DIR=/cache/bun \
     -v "$PWD":/app -w /app "$@"
 }
+# Install and typecheck, unless the caller has (scripts/test.sh all does them once for every suite).
+prepare() {
+  if [ -n "${KONTAINERS_TEST_PREPARED:-}" ]; then return; fi
+  bun_run "$BUN_IMAGE" sh -c 'bun install --frozen-lockfile && ./node_modules/.bin/tsc --noEmit'
+}
 
 docker network create --internal=false "$NET" >/dev/null
-bun_run "$BUN_IMAGE" bun install --frozen-lockfile
-bun_run "$BUN_IMAGE" ./node_modules/.bin/tsc --noEmit
 
-if [ "$SUITE" = all ] || [ "$SUITE" = unit ]; then
-  bun_run "$BUN_IMAGE" bun test tests/unit
+# Every suite at once, each a run of this script of its own. Longest first, so the short ones fill
+# in around them when JOBS is less than the number of suites.
+if [ "$SUITE" = all ]; then
+  LOGS=.scratch/test-logs
+  rm -rf "$LOGS" && mkdir -p "$LOGS"
+  SUITES=${SUITES:-api copies e2e renewal proxy image compose unit}
+  prepare
+  image_build
+  image_ready
+  echo "$(echo $SUITES | wc -w | tr -d ' ') suites, ${JOBS:-all} at a time; logs in $LOGS/"
+  t0=$(date +%s)
+  export KONTAINERS_TEST_PREPARED=1 KONTAINERS_TEST_PREBUILT=1 TEST_IMAGE="$IMG"
+  # shellcheck disable=SC2016
+  printf '%s\n' $SUITES | xargs -P "${JOBS:-0}" -I{} sh -c '
+    s=$(date +%s); rc=0; scripts/test.sh "$1" > "$2/$1.log" 2>&1 || rc=$?
+    echo "$rc" > "$2/$1.rc"
+    if [ "$rc" = 0 ]; then r=passed; else r="FAILED (exit $rc)"; fi
+    echo "  $1: $r in $(($(date +%s) - s)) s"' sh {} "$LOGS" || true
+  failed=
+  for s in $SUITES; do [ "$(cat "$LOGS/$s.rc" 2>/dev/null)" = 0 ] || failed="$failed $s"; done
+  for s in $failed; do echo "--- $s: the end of $LOGS/$s.log"; tail -40 "$LOGS/$s.log"; done
+  if [ -n "$failed" ]; then echo "failed:$failed ($(($(date +%s) - t0)) s)"; exit 1; fi
+  echo "all suites passed in $(($(date +%s) - t0)) s"
+  exit 0
 fi
 
-if [ "$SUITE" != unit ]; then
-  start_dind
+# The slow parts start first and run side by side: the daemons boot, the image builds and the
+# images the suite needs are pulled while bun installs and typechecks.
+if [ "$SUITE" != unit ]; then dind_start "$DIND" dind "$SOCKVOL"; fi
+if [ "$SUITE" = api ]; then
+  k=2; while [ $k -le "$API_WORKERS" ]; do dind_start "$DIND-$k" "dind-$k"; k=$((k + 1)); done
+fi
+case $SUITE in image|e2e|proxy|renewal|compose|screenshots) image_build ;; esac
+case $SUITE in image|e2e) pull_bg "$SOCKPROXY_IMAGE" ;; esac
+case $SUITE in e2e|screenshots) pull_bg "$PWIMG" ;; esac
+case $SUITE in proxy|renewal|screenshots) pull_bg "$PEBBLE"; pull_bg "$CHALL" ;; esac
+prepare
+
+if [ "$SUITE" = unit ]; then
+  # A worker per CPU, each file in a process of its own.
+  bun_run "$BUN_IMAGE" bun test --parallel tests/unit
 fi
 
-if [ "$SUITE" = all ] || [ "$SUITE" = api ]; then
-  bun_run -e KONTAINERS_TEST_DOCKER_HOST=tcp://dind:2375 "$BUN_IMAGE" bun test --timeout 120000 ${API_FILES:-tests/api}
+for d in $DINDS; do dind_wait "$d"; done
+
+if [ "$SUITE" = api ]; then
+  # One daemon per worker; tests/api/helpers.ts picks the worker's own from the list.
+  hosts=tcp://dind:2375
+  k=2; while [ $k -le "$API_WORKERS" ]; do hosts="$hosts,tcp://dind-$k:2375"; k=$((k + 1)); done
+  # The slowest files first, from tests/api/timings.json (API_UPDATE_TIMINGS=1 rewrites it from this run).
+  parallel=; [ "$API_WORKERS" -le 1 ] || parallel="--parallel=$API_WORKERS --timings=tests/api/timings.json${API_UPDATE_TIMINGS:+ --update-timings}"
+  bun_run -e KONTAINERS_TEST_DOCKER_HOST="$hosts" "$BUN_IMAGE" bun test --timeout 120000 $parallel ${API_FILES:-tests/api}
 fi
 if [ "$SUITE" = copies ]; then
   docker exec "$DIND" docker info --format '{{.DriverStatus}}' | grep -q containerd || { echo 'copies: the test daemon does not use the containerd image store'; exit 1; }
@@ -85,24 +188,22 @@ fi
 # A fresh app container from the image, Docker API through the socket proxy as in compose.yaml.
 # No -p: test containers join the app's network namespace and use 127.0.0.1. Sets TOKEN.
 # $1: more docker run options for the app container.
+app_token() { docker logs "$APP" 2>&1 | grep -q 'setup token'; }
 start_app() {
+  image_ready
   if ! docker inspect "$SOCKPROXY" >/dev/null 2>&1; then
-    docker build -q -t "$IMG" . >/dev/null
     # The proxy reads dind's socket from the shared volume.
     docker run -d --name "$SOCKPROXY" --network "$NET" --network-alias docker-proxy \
       -v "$SOCKVOL":/var/run -e CONTAINERS=1 -e IMAGES=1 -e NETWORKS=1 -e VOLUMES=1 -e POST=1 \
-      -e ALLOW_START=1 -e ALLOW_STOP=1 -e ALLOW_RESTARTS=1 -e DISTRIBUTION=1 tecnativa/docker-socket-proxy:0.3.0 >/dev/null
+      -e ALLOW_START=1 -e ALLOW_STOP=1 -e ALLOW_RESTARTS=1 -e DISTRIBUTION=1 "$SOCKPROXY_IMAGE" >/dev/null
   fi
   docker rm -f "$APP" >/dev/null 2>&1 || true
   docker run -d --name "$APP" --network "$NET" -e DOCKER_HOST=tcp://docker-proxy:2375 ${1:-} "$IMG" >/dev/null
-  i=0
-  until docker logs "$APP" 2>&1 | grep -q 'setup token'; do
-    i=$((i + 1)); [ $i -gt 30 ] && { docker logs "$APP"; exit 1; }; sleep 1
-  done
+  wait_until 30 app_token || { docker logs "$APP"; exit 1; }
   TOKEN=$(docker logs "$APP" 2>&1 | sed -n 's/.*setup token: \([^ ]*\).*/\1/p' | head -1)
 }
 
-if [ "$SUITE" = all ] || [ "$SUITE" = image ]; then
+if [ "$SUITE" = image ]; then
   start_app
   [ "$(docker exec "$APP" id -u)" != 0 ] || { echo "image runs as root"; exit 1; }
   docker run --rm --network "container:$APP" -v "$CACHE":/cache -v "$PWD":/app -w /app \
@@ -118,35 +219,35 @@ if [ "$SUITE" = all ] || [ "$SUITE" = image ]; then
     "$BUN_IMAGE" bun test --timeout 180000 tests/diskfull
 fi
 
-if [ "$SUITE" = all ] || [ "$SUITE" = e2e ]; then
+if [ "$SUITE" = e2e ]; then
   start_app
+  pulls_done
   docker run --rm --network "container:$APP" --shm-size=1g -v "$PWD":/app -w /app \
     -e KONTAINERS_TEST_URL=http://127.0.0.1:8080 -e KONTAINERS_TEST_SETUP_TOKEN="$TOKEN" \
-    mcr.microsoft.com/playwright:v1.65.1-noble ./node_modules/.bin/playwright test
+    "$PWIMG" ./node_modules/.bin/playwright test
 fi
 
 # Pebble (a test ACME server) and the kontainers it issues certificates for, inside dind. Everything
 # below runs inside dind, so kontainers manages the same daemon its targets run on, as on a real
 # host. D runs a docker command against the dind daemon.
 D() { docker exec -i "$DIND" docker "$@"; }
-PEBBLE=ghcr.io/letsencrypt/pebble:latest
-CHALL=ghcr.io/letsencrypt/pebble-challtestsrv:latest
 
 # Starts Pebble, a DNS stub that points every name at kontainers, and kontainers with the proxy on.
 # Sets KIP (kontainers' address on the test network) and TOKEN.
 #   ACME_VALIDITY  lifetime in seconds of Pebble's default-profile certificates (default: its own, 90 days)
 #   ACME_ENV       extra "-e NAME=value" options for kontainers
+kontainers_token() { D logs kontainers 2>&1 | grep -q 'setup token'; }
 acme_stack() {
-  docker build -q -t "$IMG" . >/dev/null
-  docker pull -q "$PEBBLE" >/dev/null && docker pull -q "$CHALL" >/dev/null
+  image_ready
+  pulls_done
+  docker image inspect "$PEBBLE" >/dev/null 2>&1 || docker pull -q "$PEBBLE" >/dev/null
+  docker image inspect "$CHALL" >/dev/null 2>&1 || docker pull -q "$CHALL" >/dev/null
   docker save "$IMG" "$PEBBLE" "$CHALL" | D load -q >/dev/null
   [ "$IMG" = kontainers:test ] || D tag "$IMG" kontainers:test
   [ -z "${KIMG:-}" ] || D tag kontainers:test "$KIMG"
 
   D network create kt >/dev/null
-  # A clean /work: in "all", proxy and renewal share one dind, and a second `docker cp tests`
-  # would nest the copy as /work/tests/tests, so bun would run both suites at once.
-  docker exec "$DIND" sh -c 'rm -rf /work && mkdir -p /work'
+  docker exec "$DIND" mkdir -p /work
   t=$(D create "$PEBBLE")
   D cp "$t:/test/certs/pebble.minica.pem" - | docker exec -i "$DIND" tar -x -C /tmp
   D cp "$t:/test/config/pebble-config.json" - | docker exec -i "$DIND" tar -x -C /work
@@ -175,10 +276,7 @@ acme_stack() {
   D run -d --name pebble --network kt -e PEBBLE_VA_NOSLEEP=1 \
     -v /work/pebble-config.json:/test/config/pebble-config.json:ro "$PEBBLE" \
     -config test/config/pebble-config.json -dnsserver challtestsrv:8053 >/dev/null
-  i=0
-  until D logs kontainers 2>&1 | grep -q 'setup token'; do
-    i=$((i + 1)); [ $i -gt 30 ] && { D logs kontainers; exit 1; }; sleep 1
-  done
+  wait_until 30 kontainers_token || { D logs kontainers; exit 1; }
   TOKEN=$(D logs kontainers 2>&1 | sed -n 's/.*setup token: \([^ ]*\).*/\1/p' | head -1)
 
   docker cp tests "$DIND:/work/tests"
@@ -208,48 +306,32 @@ acme_driver() {
     echo "--- kontainers log"; D logs kontainers 2>&1 | tail -60 | cut -c1-400; echo "--- pebble log"; D logs pebble 2>&1 | tail -20 | cut -c1-300; exit $rc; fi
 }
 
-# Removes every container, volume and network the suite made inside the throwaway dind (kontainers,
-# Pebble, the DNS stub, the targets the tests created, the proxy network), so the next suite starts
-# clean. Only the dind daemon is touched, never the host's.
-acme_teardown() {
-  docker exec "$DIND" sh -c '
-    ids=$(docker ps -aq); [ -z "$ids" ] || docker rm -f -v $ids >/dev/null
-    vols=$(docker volume ls -q); [ -z "$vols" ] || docker volume rm $vols >/dev/null
-    nets=$(docker network ls -q --filter type=custom); [ -z "$nets" ] || docker network rm $nets >/dev/null' 2>&1 || true
-}
-
-if [ "$SUITE" = all ] || [ "$SUITE" = proxy ]; then
+if [ "$SUITE" = proxy ]; then
   acme_stack
   acme_driver tests/proxy "--add-host app.test:$KIP --add-host plain.test:$KIP --add-host nothing.test:$KIP"
-  acme_teardown
 fi
 
 # Certificates last 90 seconds and Caddy checks every 10 seconds. Caddy renews when a third of the
 # lifetime is left, so a renewal is due about every 60 seconds.
-if [ "$SUITE" = all ] || [ "$SUITE" = renewal ]; then
+if [ "$SUITE" = renewal ]; then
   ACME_VALIDITY=90 ACME_ENV="-e KONTAINERS_ACME_RENEW_CHECK=10" acme_stack
   acme_driver tests/renewal "--add-host renew.test:$KIP"
-  acme_teardown
 fi
 
-if [ "$SUITE" = all ] || [ "$SUITE" = compose ]; then
+C() { docker exec -w /compose "$DIND" docker compose "$@"; }
+compose_token() { C logs kontainers 2>&1 | grep -q 'setup token'; }
+compose_ready() { docker exec "$DIND" wget -qO- http://127.0.0.1:8080/readyz 2>/dev/null | grep -q ready; }
+if [ "$SUITE" = compose ]; then
   # The README's compose instructions, verbatim, inside dind (so "127.0.0.1" is dind's loopback).
-  docker image inspect "$IMG" >/dev/null 2>&1 || docker build -q -t "$IMG" . >/dev/null
+  image_ready
   docker save "$IMG" | docker exec -i "$DIND" docker load -q >/dev/null
   # Under the tag compose.yaml names, so compose runs this build instead of pulling.
   docker exec "$DIND" docker tag "$IMG" "$(sed -n 's/^ *image: *\(ataiva\/kontainers:[^ ]*\).*/\1/p' compose.yaml | head -1)"
   docker exec "$DIND" mkdir -p /compose
   docker cp compose.yaml "$DIND:/compose/compose.yaml"
-  C() { docker exec -w /compose "$DIND" docker compose "$@"; }
   C up -d --quiet-pull 2>&1 | tail -3
-  i=0
-  until C logs kontainers 2>&1 | grep -q 'setup token'; do
-    i=$((i + 1)); [ $i -gt 30 ] && { C logs; exit 1; }; sleep 1
-  done
-  i=0
-  until docker exec "$DIND" wget -qO- http://127.0.0.1:8080/readyz 2>/dev/null | grep -q ready; do
-    i=$((i + 1)); [ $i -gt 30 ] && { echo "readyz never passed"; C logs; exit 1; }; sleep 1
-  done
+  wait_until 30 compose_token || { C logs; exit 1; }
+  wait_until 30 compose_ready || { echo "readyz never passed"; C logs; exit 1; }
   [ "$(C port kontainers 8080)" = 127.0.0.1:8080 ] || { echo "compose publishes $(C port kontainers 8080), expected 127.0.0.1:8080"; exit 1; }
   docker exec "$DIND" wget -qO- http://127.0.0.1:8080/setup | grep -q 'First-run setup' || { echo "setup page missing"; exit 1; }
   # The socket proxy is on an internal network with no published port.
@@ -261,7 +343,6 @@ fi
 # Not part of "all": regenerates docs/screenshots/*.png from a realistic host (a compose stack, a
 # container created in kontainers, proxy rules with Pebble certificates) and measures the image.
 if [ "$SUITE" = screenshots ]; then
-  PWIMG=mcr.microsoft.com/playwright:v1.65.1-noble
   # Under its release name, as a reader would see it on their own host.
   KIMG="ataiva/kontainers:$(sed -n 's/.*"version": "\(.*\)".*/\1/p' package.json)" acme_stack
   docker image inspect "$PWIMG" >/dev/null 2>&1 || docker pull -q "$PWIMG" >/dev/null
@@ -305,5 +386,4 @@ if [ "$SUITE" = screenshots ]; then
     done'
   D rm -f kstart >/dev/null
   docker exec -w /work/shots-src "$DIND" docker compose -f demo-compose.yaml down -v >/dev/null 2>&1
-  acme_teardown
 fi

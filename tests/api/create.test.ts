@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { Client, DOCKER, readyServer, type Running } from './helpers';
 
 const run = Math.random().toString(36).slice(2, 8);
-const NET = `cr-net-${run}`, NAME = `cr-app-${run}`, PEER = `cr-peer-${run}`, DUP = `cr-dup-${run}`, SRC = `cr-src-${run}`, MV = `cr-mv-${run}`, MOVED = `cr-moved-${run}`;
+const NET = `cr-net-${run}`, NAME = `cr-app-${run}`, PEER = `cr-peer-${run}`, DUP = `cr-dup-${run}`, SRC = `cr-src-${run}`, MV = `cr-mv-${run}`, MOVED = `cr-moved-${run}`, UNUSED = `cr-unused-${run}`;
 const api = (path: string, init: RequestInit = {}) => fetch(`${DOCKER.replace(/^tcp:\/\//, 'http://')}/v1.41${path}`, init);
 const inspect = async (name: string) => (await (await api(`/containers/${name}/json`)).json()) as any;
 // The New container form's fields as a browser would send them (ticked boxes only).
@@ -32,7 +32,7 @@ describe.skipIf(!DOCKER)('create with limits and a network', () => {
   beforeAll(async () => { ({ srv, c } = await readyServer({ KONTAINERS_UPDATE_CHECK_HOURS: '0' })); }, 60000);
   afterAll(async () => {
     for (const n of [NAME, PEER, DUP, SRC, MV]) await api(`/containers/${n}?force=1`, { method: 'DELETE' });
-    await api(`/images/${MOVED}:1?force=1`, { method: 'DELETE' });
+    for (const ref of [`${MOVED}:1`, `${UNUSED}:1`]) await api(`/images/${ref}?force=1`, { method: 'DELETE' });
     await api(`/networks/${NET}`, { method: 'DELETE' });
     await srv?.stop();
   });
@@ -101,12 +101,20 @@ describe.skipIf(!DOCKER)('create with limits and a network', () => {
   }, 60000);
 
   test('the images page says which containers use each image, and lists the unused ones', async () => {
+    // An image of its own that no container uses (a commit of a container removed straight after):
+    // the daemon is shared with the other test files, which run in no fixed order, so whether one
+    // of them has left an unused image behind by now is chance.
+    const tmp = `${UNUSED}-tmp`;
+    expect((await api(`/containers/create?name=${tmp}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ Image: 'busybox:1.36', Cmd: ['true'] }) })).status).toBe(201);
+    expect((await api(`/commit?container=${tmp}&repo=${UNUSED}&tag=1`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).status).toBe(201);
+    expect((await api(`/containers/${tmp}`, { method: 'DELETE' })).status).toBe(204);
     const all = await c.page('/images');
     expect(all).toContain('<th>Used by</th>');
     expect(all).toContain(NAME);
     expect(all).toContain('href="/images?unused=1"');
     const unused = await c.page('/images?unused=1');
     expect(unused).toContain('no container uses. <a href="/images">Show all</a>');
+    expect(unused).toContain(`${UNUSED}:1`);
     expect(unused).not.toContain('busybox:1.36');
   });
 

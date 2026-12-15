@@ -1,10 +1,9 @@
 name: dockerhub-description
 
-# Sets the Docker Hub page of ataiva/kontainers from README.md. Runs after a release and on demand.
+# Sets the Docker Hub page of ataiva/kontainers from README.md, on demand. A release sets it too, as
+# the last step of release.yml (keep the two in step).
 
 on:
-  push:
-    tags: ['v*.*.*']
   workflow_dispatch:
 
 permissions:
