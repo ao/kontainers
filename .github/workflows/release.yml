@@ -2,29 +2,30 @@ name: release
 
 # Runs when a version tag (v0.2.0, ...) is pushed. Needs the repository secrets
 # DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (a Docker Hub access token with write access to ataiva/kontainers).
+#
+# Nothing is published unless every suite passed on the tagged files: in a ci run for a push to
+# main with the same files (waited for if it is still running), or, when there is none or it did
+# not pass, run here through ci.yml (tagging after the merge saves that second run). Each
+# architecture is built on a runner of its own (no emulation) and pushed by digest; the last job
+# puts both under the version tag and :latest.
 
 on:
   push:
     tags: ['v*.*.*']
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  test:
+  tested:
     runs-on: ubuntu-24.04
-    strategy:
-      matrix:
-        suite: [unit, api, copies, image, e2e, proxy, renewal, compose]
-    steps:
-      - uses: actions/checkout@v7
-      - run: scripts/test.sh ${{ matrix.suite }}
-        env:
-          DIND_MIRROR: https://mirror.gcr.io
-
-  publish:
-    needs: test
-    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      passed: ${{ steps.ci.outputs.passed }}
     steps:
       - uses: actions/checkout@v7
       - name: Check the tag matches package.json
@@ -32,23 +33,94 @@ jobs:
         run: |
           test "v$(jq -r .version package.json)" = "$GITHUB_REF_NAME"
           echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-qemu-action@v4
+      # A ci run for a push to main that tested these very files: the tagged commit, or the merge
+      # commit of an up-to-date pull request whose head was tagged. Waited for if still running.
+      - name: Did ci pass on these files?
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tree=$(git rev-parse 'HEAD^{tree}')
+          passed=false run=
+          for r in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&per_page=10" \
+              --jq '.workflow_runs[] | select(.conclusion == null or .conclusion == "success") | "\(.id):\(.head_sha)"' || true); do
+            if [ "$(gh api "repos/$GITHUB_REPOSITORY/git/commits/${r#*:}" --jq .tree.sha || true)" = "$tree" ]; then run=${r%%:*}; break; fi
+          done
+          # At most 20 minutes for one still running; after that the suites run here instead.
+          if [ -n "$run" ] && timeout 1200 gh run watch "$run" -R "$GITHUB_REPOSITORY" --interval 10 --exit-status >/dev/null; then passed=true; fi
+          echo "ci run with the files of $GITHUB_SHA: ${run:-none}; passed: $passed"
+          echo "passed=$passed" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: tested
+    if: needs.tested.outputs.passed != 'true'
+    uses: ./.github/workflows/ci.yml
+
+  image:
+    needs: [tested, test]
+    # After the tests here, or without them when ci passed on these files.
+    if: ${{ !cancelled() && needs.tested.result == 'success' && (needs.test.result == 'success' || (needs.test.result == 'skipped' && needs.tested.outputs.passed == 'true')) }}
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - uses: docker/build-push-action@v7
+      - id: build
+        uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
+          platforms: linux/${{ matrix.arch }}
           provenance: true
           sbom: true
-          # Image tags carry no "v" (ataiva/kontainers:0.2.0), as the README and compose.yaml use them.
-          tags: |
-            ataiva/kontainers:${{ steps.version.outputs.version }}
-            ataiva/kontainers:latest
+          # No tag yet: the publish job tags both architectures at once.
+          outputs: type=image,name=ataiva/kontainers,push-by-digest=true,name-canonical=true,push=true
+      - name: Keep the digest for the publish job
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: mkdir -p digests && echo "$DIGEST" > "digests/${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/${{ matrix.arch }}
+          retention-days: 1
+
+  publish:
+    needs: [tested, image]
+    # Stated, because the default (success()) would skip this job whenever test was skipped.
+    if: ${{ !cancelled() && needs.tested.result == 'success' && needs.image.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      # Image tags carry no "v" (ataiva/kontainers:0.2.0), as the README and compose.yaml use them.
+      - name: Tag both architectures as ataiva/kontainers:${{ needs.tested.outputs.version }} and :latest
+        env:
+          VERSION: ${{ needs.tested.outputs.version }}
+        run: |
+          docker buildx imagetools create -t "ataiva/kontainers:$VERSION" -t ataiva/kontainers:latest \
+            "ataiva/kontainers@$(cat digests/amd64)" "ataiva/kontainers@$(cat digests/arm64)"
+          docker buildx imagetools inspect "ataiva/kontainers:$VERSION"
       - name: GitHub release with the changelog section for this version
         env:
           GH_TOKEN: ${{ github.token }}
@@ -56,3 +128,11 @@ jobs:
           v="${GITHUB_REF_NAME#v}"
           awk -v v="$v" '$0 ~ "^## " v { on = 1; next } /^## / && on { exit } on' CHANGELOG.md > notes.md
           gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md
+      # As dockerhub.yml does on demand; here once the image is out, without a runner of its own.
+      - uses: peter-evans/dockerhub-description@v5
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ataiva/kontainers
+          short-description: Web UI for one Docker host, with domain proxy rules and automatic HTTPS. Use 0.2.1 or later.
+          readme-filepath: README.md

@@ -31,7 +31,7 @@ jobs:
           TO: ${{ inputs.to }}
         run: |
           for t in "$FROM" "$TO"; do
-            echo "$t" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+$' || { echo "not a version tag: $t"; exit 1; }
+            [[ "$t" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a version tag: $t"; exit 1; }
           done
           docker buildx imagetools create -t "ataiva/kontainers:$TO" "ataiva/kontainers:$FROM"
           docker buildx imagetools inspect "ataiva/kontainers:$TO"
