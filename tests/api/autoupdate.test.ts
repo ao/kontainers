@@ -212,14 +212,17 @@ describe.skipIf(!DOCKER)('automatic updates and notifications', () => {
       const c2 = new Client(srv.base);
       expect((await c2.post('/login', { username: 'admin', password: PW }, { csrf: false })).status).toBe(303);
       await c2.page(`/containers/${NAME}`);
-      // An edit that recreates (and so settles for 3 s) against an update and a stop sent meanwhile.
+      // An edit that recreates (and so settles for 3 s) against an update and a stop sent meanwhile:
+      // once the new container has the name. (Until then the old one is set aside under another
+      // name for a moment, and a request then finds no container of that name at all.)
       const c3 = new Client(srv.base);
       expect((await c3.post('/login', { username: 'admin', password: PW }, { csrf: false })).status).toBe(303);
       await c3.page(`/containers/${NAME}`);
+      const recreated = async () => { for (let i = 0; i < 600 && (await inspect(NAME))?.Config?.Cmd?.[1] !== '601'; i++) await Bun.sleep(50); };
       const [edit, upd, stop] = await Promise.all([
         c.submit(`/containers/${NAME}/edit`, { image: 'busybox:1.36', pull: '', cmd: 'sleep 601', ports: '', env: '', volumes: '', restart: 'no' }),
-        (async () => { await Bun.sleep(1500); return c2.submit(`/containers/${NAME}/update`, {}); })(),
-        (async () => { await Bun.sleep(1500); return c3.submit(`/containers/${NAME}/stop`, {}); })(),
+        (async () => { await recreated(); return c2.submit(`/containers/${NAME}/update`, {}); })(),
+        (async () => { await recreated(); return c3.submit(`/containers/${NAME}/stop`, {}); })(),
       ]);
       expect(edit.flash).toBe(`Saved the settings of ${NAME}; it was recreated.`);
       expect(upd.error, JSON.stringify({ edit: [edit.flash, edit.error], upd: [upd.flash, upd.error], stop: [stop.flash, stop.error] })).toContain('already running');
