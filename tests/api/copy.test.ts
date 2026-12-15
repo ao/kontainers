@@ -296,8 +296,10 @@ describe.skipIf(!DOCKER)('updating containers made outside kontainers', () => {
       expect(page).toContain('Update all (2)');
       const r = await c.submit(`/projects/${proj2}/update`, {});
       expect(r.error).toBe('');
-      // Done within 20 s, or going on in the background.
-      expect([`Updated 2 of 2 containers of ${proj2} (${proj2}-a-1, ${proj2}-b-1).`, `Updating 2 containers of ${proj2}, one at a time; this takes a while. Each update shows on the Activity page; reload the Containers page later.`]).toContain(r.flash);
+      // Done within 20 s, in the order Docker lists them (compose starts both at once), or going on
+      // in the background.
+      const updatedBoth = (x: string, y: string) => `Updated 2 of 2 containers of ${proj2} (${proj2}-${x}-1, ${proj2}-${y}-1).`;
+      expect([updatedBoth('a', 'b'), updatedBoth('b', 'a'), `Updating 2 containers of ${proj2}, one at a time; this takes a while. Each update shows on the Activity page; reload the Containers page later.`]).toContain(r.flash);
       // In either order: each one created, then (old one stopped) started.
       const updated = async (n: string) => { const x = await inspect(n); return x.Config?.Env?.includes('RELEASE=8') && x.State?.Running; };
       await until('both updated', async () => (await updated(`${proj2}-a-1`)) && (await updated(`${proj2}-b-1`)), 90000);

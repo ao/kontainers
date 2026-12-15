@@ -106,6 +106,8 @@ describe.skipIf(!DOCKER)('automatic updates and notifications', () => {
     expect(now.Config.Cmd).toEqual(['sleep', '600']);
     await until('the autoupdate note', async () => got.find(g => g.event === 'autoupdate'));
     expect(got.find(g => g.event === 'autoupdate')).toMatchObject({ title: `Updated ${WEB}`, container: WEB });
+    // The "newer image" notes go out at the end of the pass, after the automatic updates in it.
+    await until('the "newer image" note', async () => got.find(g => g.event === 'update'));
     expect(got.filter(g => g.event === 'update').map(g => g.container)).toEqual([OTHER]);
     expect((await inspect(OTHER)).Image).toBe(oldId); // not opted in: left alone
     const page = await c.page(`/containers/${WEB}`);
