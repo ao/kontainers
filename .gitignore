@@ -6,3 +6,4 @@ playwright-report/
 *.db-wal
 *.db-shm
 !tests/fixtures/*.db
+.scratch/
